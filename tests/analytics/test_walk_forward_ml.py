@@ -7,6 +7,7 @@ import pytest
 from alphalab.analytics.walk_forward_ml import (
     ExpandingRidgeEstimator,
     WalkForwardConfig,
+    combine_walk_forward_ensemble,
     verify_no_lookahead_leakage,
     walk_forward_predict,
 )
@@ -124,3 +125,91 @@ def test_verify_no_lookahead_leakage_passes_clean_and_catches_leaky() -> None:
     )
     assert leaky_check.passed is False
     assert leaky_check.max_abs_diff > 1e-6
+
+
+def test_target_transform_rank_is_leak_free_and_validated() -> None:
+    features, target = _synthetic_panel(n_dates=24, n_assets=8, seed=11)
+    dates = pd.DatetimeIndex(features.index.get_level_values("date").unique()).sort_values()
+    cutoff = dates[18]
+
+    with pytest.raises(ValueError, match="target_transform"):
+        WalkForwardConfig(min_train_periods=6, target_transform="zscore")
+
+    cfg = WalkForwardConfig(
+        min_train_periods=10,
+        purge_lag=1,
+        standardization="zscore",
+        target_transform="rank",
+    )
+    res = walk_forward_predict(features, target, config=cfg)
+    assert not res.predictions.empty
+    # Centered percentile ranks are bounded in [-0.5, 0.5]; predictions stay well-scaled.
+    assert np.isfinite(res.predictions.to_numpy(dtype=float)).all()
+
+    check = verify_no_lookahead_leakage(
+        lambda x, y: walk_forward_predict(x, y, config=cfg).predictions,
+        features,
+        target,
+        cutoff_date=cutoff,
+    )
+    assert check.passed is True
+    assert check.max_abs_diff <= 1e-12
+
+
+def test_combine_walk_forward_ensemble_weighting_and_leakage() -> None:
+    _, target = _synthetic_panel(n_dates=24, n_assets=10, seed=5)
+    dates = pd.DatetimeIndex(target.index.get_level_values("date").unique()).sort_values()
+
+    # Construct a perfect positive model and an inverted model.
+    good_model = target * 2.0 + 1.0
+    bad_model = -target * 3.0 - 0.5
+    preds_df = pd.DataFrame({"good": good_model, "bad": bad_model})
+
+    combined, weights = combine_walk_forward_ensemble(
+        {"good": good_model, "bad": bad_model},
+        target,
+        lookback_periods=8,
+        purge_lag=1,
+        temperature=0.05,
+        min_periods=4,
+    )
+    assert not combined.empty
+    assert list(weights.columns) == ["good", "bad"]
+    assert np.allclose(weights.sum(axis=1).to_numpy(dtype=float), 1.0, atol=1e-12)
+    # Warm-up periods use equal weights.
+    assert np.allclose(weights.iloc[:4].to_numpy(dtype=float), 0.5, atol=1e-12)
+    # After warm-up, the positive-IC model strictly dominates.
+    assert (weights.iloc[5:]["good"] > 0.99).all()
+    assert (weights.iloc[5:]["bad"] < 0.01).all()
+
+    # Leakage verification: perturbing features/targets after cutoff cannot affect <= cutoff.
+    cutoff = dates[16]
+    check = verify_no_lookahead_leakage(
+        lambda x, y: combine_walk_forward_ensemble(
+            {col: x[col] for col in x.columns},
+            y,
+            lookback_periods=8,
+            purge_lag=1,
+            temperature=0.05,
+            min_periods=4,
+        )[0],
+        preds_df,
+        target,
+        cutoff_date=cutoff,
+    )
+    assert check.passed is True
+    assert check.max_abs_diff <= 1e-12
+
+    # Argument validation.
+    with pytest.raises(ValueError, match="non-empty"):
+        combine_walk_forward_ensemble({}, target)
+    with pytest.raises(ValueError, match="purge_lag"):
+        combine_walk_forward_ensemble({"good": good_model}, target, purge_lag=0)
+    with pytest.raises(ValueError, match="lookback_periods"):
+        combine_walk_forward_ensemble({"good": good_model}, target, lookback_periods=1)
+    with pytest.raises(ValueError, match="min_periods"):
+        combine_walk_forward_ensemble(
+            {"good": good_model}, target, lookback_periods=6, min_periods=7
+        )
+    with pytest.raises(ValueError, match="temperature"):
+        combine_walk_forward_ensemble({"good": good_model}, target, temperature=0.0)

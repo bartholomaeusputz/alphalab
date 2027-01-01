@@ -26,6 +26,7 @@ from alphalab.analytics.walk_forward_ml import (
     LeakageCheckResult,
     WalkForwardConfig,
     WalkForwardResult,
+    combine_walk_forward_ensemble,
     verify_no_lookahead_leakage,
     walk_forward_predict,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "WalkForwardConfig",
     "WalkForwardResult",
     "audit_annual_return_table",
+    "combine_walk_forward_ensemble",
     "equal_weight_benchmark",
     "evaluate_factor",
     "factor_attribution",
